@@ -102,7 +102,7 @@ object Download {
         .timeout(5.seconds)
 
     def nextRequest(semaphore: Semaphore[IO]) =
-      semaphore.permit >> pieces.stream(connection.availability.get, speedInfo.cls.get)
+      semaphore.acquire.as(pieces.stream(connection.availability.get, speedInfo.cls.get))
 
     def fireRequests(
       semaphore: Semaphore[IO],
@@ -110,26 +110,31 @@ object Download {
       downloadedBytes: Topic[IO, Long]
     ) =
       Stream
-        .resource(nextRequest(semaphore))
+        .eval(nextRequest(semaphore))
         .interruptWhen(
           IO.sleep(1.minute).as(Left(Error.TimeoutWaitingForPiece(1.minute)))
         )
         .repeat
-        .map { (request, promise) =>
-          Stream.eval(
-            sendRequest(request).attempt.flatMap {
-              case Right(bytes) =>
-                failureCounter.set(0) >> downloadedBytes.publish1(bytes.size) >> promise.complete(bytes)
-              case Left(_) =>
-                failureCounter
-                  .updateAndGet(_ + 1)
-                  .flatMap(count =>
-                    if count >= 10
-                    then IO.raiseError(Error.PeerDoesNotRespond())
-                    else IO.unit
-                  )
+        .map { requestResource =>
+          Stream
+            .resource(requestResource)
+            .flatMap { (request, promise) =>
+              Stream.eval(
+                sendRequest(request).attempt.flatMap {
+                  case Right(bytes) =>
+                    failureCounter.set(0) >> downloadedBytes.publish1(bytes.size) >> promise.complete(bytes)
+                  case Left(_) =>
+                    failureCounter
+                      .updateAndGet(_ + 1)
+                      .flatMap(count =>
+                        if count >= 10
+                        then IO.raiseError(Error.PeerDoesNotRespond())
+                        else IO.unit
+                      )
+                }
+              )
             }
-          )
+            .guarantee(semaphore.release)
         }
         .parJoinUnbounded
         .compile
