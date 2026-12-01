@@ -102,7 +102,7 @@ object Download {
         .timeout(5.seconds)
 
     def nextRequest(semaphore: Semaphore[IO]) =
-      semaphore.acquire.as(pieces.stream(connection.availability.get, speedInfo.cls.get))
+      semaphore.permit >> pieces.stream(connection.availability.get, speedInfo.cls.get)
 
     def fireRequests(
       semaphore: Semaphore[IO],
@@ -110,14 +110,13 @@ object Download {
       downloadedBytes: Topic[IO, Long]
     ) =
       Stream
-        .eval(nextRequest(semaphore))
-        .interruptWhen(
-          IO.sleep(1.minute).as(Left(Error.TimeoutWaitingForPiece(1.minute)))
-        )
-        .repeat
+        .repeatEval(IO.pure(nextRequest(semaphore)))
         .map { requestResource =>
           Stream
             .resource(requestResource)
+            .interruptWhen(
+              IO.sleep(1.minute).as(Left(Error.TimeoutWaitingForPiece(1.minute)))
+            )
             .flatMap { (request, promise) =>
               Stream.eval(
                 sendRequest(request).attempt.flatMap {
@@ -134,9 +133,8 @@ object Download {
                 }
               )
             }
-            .guarantee(semaphore.release)
         }
-        .parJoinUnbounded
+        .parJoin(100)
         .compile
         .drain
 
